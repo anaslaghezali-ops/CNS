@@ -8,7 +8,7 @@
   "use strict";
 
   /** Version affichée dans le pied de page : permet de vérifier le code réellement chargé. */
-  var BUILD = "2026-11-10 · 2";
+  var BUILD = "2026-12-02 · 1";
 
   // ----------------------------------------------------------------------- //
   // Constantes / règles métier
@@ -113,6 +113,8 @@
   var SAME_AMOUNT_TOL = 1;
   /** Journée caisse POS : de 03:00 à 02:59 le lendemain (pas minuit–minuit). */
   var POS_BUSINESS_DAY_START_HOUR = 3;
+  /** Split Cash + CB : écart max (min) entre ticket POS et part carte au TPE quand l'heure est connue. */
+  var SPLIT_NAPS_WINDOW_MIN = 60;
 
   // ----------------------------------------------------------------------- //
   // Helpers
@@ -321,16 +323,114 @@
     return out;
   }
 
+  /**
+   * Date + heure d'une ligne du nouveau relevé TPE (depuis nov. 2026) :
+   * « Date » = JJ/MM/AAAA (texte, format français — JAMAIS new Date(), qui lirait MM/JJ),
+   * « Heure » = HH:MM. Accepte aussi des cellules Date / numéro de série Excel.
+   */
+  function napsDateTime(dateCell, timeCell) {
+    var d = null;
+    if (dateCell instanceof Date || typeof dateCell === "number") {
+      d = toDate(dateCell);
+    } else {
+      var m = s(dateCell).match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})/);
+      if (m) d = new Date(+m[3], +m[2] - 1, +m[1]);
+      else d = toDate(dateCell);
+    }
+    if (!d) return null;
+    var h = 0, mi = 0, sec = 0, hasTime = false;
+    if (timeCell instanceof Date) {
+      h = timeCell.getHours(); mi = timeCell.getMinutes(); sec = timeCell.getSeconds(); hasTime = true;
+    } else if (typeof timeCell === "number" && !isNaN(timeCell)) {
+      var tot = Math.round((timeCell % 1) * 86400);       // fraction de jour Excel
+      h = Math.floor(tot / 3600); mi = Math.floor((tot % 3600) / 60); sec = tot % 60; hasTime = true;
+    } else {
+      var t = s(timeCell).match(/^(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+      if (t) { h = +t[1]; mi = +t[2]; sec = +(t[3] || 0); hasTime = true; }
+    }
+    if (!hasTime) return { dt: d, hasTime: false };
+    return { dt: new Date(d.getFullYear(), d.getMonth(), d.getDate(), h, mi, sec), hasTime: true };
+  }
+
+  /**
+   * Relevé TPE (NAPS). Deux modèles acceptés :
+   *  - nouveau (depuis nov. 2026, feuille « Ventes ») : Date | Heure | Montant transaction |
+   *    N° autorisation | Type de carte | Statut | Montant net …  → heure disponible ;
+   *  - ancien (MON_RELEVE_NAPSPRO) : Date de transaction | Montant  → date seule.
+   * Avec l'heure, `date` = journée caisse POS (03:00 → 02:59), comme pour les tickets POS.
+   */
   function loadNAPS(ws) {
-    var raw = rowsWithHeader(ws, ["Date de transaction", "Montant"]);
+    var aoa = sheetAOA(ws);
+    var isNew = findHeaderRow(aoa, ["Montant transaction"]) >= 0;
     var out = [];
+    if (isNew) {
+      rowsWithHeader(ws, ["Montant transaction"]).forEach(function (r) {
+        if (s(r["Montant transaction"]) === "") return;
+        var dtInfo = napsDateTime(r["Date"], r["Heure"]);
+        var d = dtInfo ? dtInfo.dt : null;
+        var hasTime = !!(dtInfo && dtInfo.hasTime);
+        out.push({ row: r.__row, file: "NAPS", date_transaction: d, has_time: hasTime,
+                   date: hasTime ? posBusinessDateKey(d) : dateKey(d),
+                   montant: num(r["Montant transaction"]),
+                   montant_net: num(r["Montant net"]),
+                   auth_code: s(r["N° autorisation"]),
+                   card_type: s(r["Type de carte"]),
+                   statut: s(r["Statut"]) });
+      });
+      return out;
+    }
+    var raw = rowsWithHeader(ws, ["Date de transaction", "Montant"]);
     raw.forEach(function (r) {
       if (s(r["Montant"]) === "") return;
       var d = toDate(r["Date de transaction"]);
-      out.push({ row: r.__row, file: "NAPS", date_transaction: d, date: dateKey(d),
-                 montant: num(r["Montant"]) });
+      out.push({ row: r.__row, file: "NAPS", date_transaction: d, has_time: false,
+                 date: dateKey(d), montant: num(r["Montant"]) });
     });
     return out;
+  }
+
+  /** Clé de jour à comparer à `naps[].date` : journée caisse si le relevé a l'heure, sinon calendaire. */
+  function napsDayKeyFor(dt, naps) {
+    var timed = naps && naps.some(function (n) { return n.has_time; });
+    return timed ? posBusinessDateKey(dt) : dateKey(dt);
+  }
+
+  /** « 12:34 » d'une ligne NAPS si l'heure est connue, sinon "". */
+  function napsHour(n) { return n && n.has_time ? hhmm(n.date_transaction) : ""; }
+
+  /**
+   * Apparie les paiements CB POS d'une journée aux lignes NAPS de même montant.
+   * Avec l'heure (nouveau relevé) : on forme d'abord les paires les plus proches dans le temps
+   * (évite d'attribuer à un ticket la transaction de 95 DH d'un autre client).
+   * Sans heure : ordre du fichier, comme avant. Pas de fenêtre maximale : l'heure départage
+   * seulement entre montants identiques, elle ne crée pas d'anomalie.
+   * Retourne { posIdx: napsIdx } et marque `used` (Set d'index NAPS).
+   */
+  function pairPosNapsByAmount(posDay, napsDay, used, amountOf, tol) {
+    var pairs = [];
+    posDay.forEach(function (p, pi) {
+      var amt = amountOf(p);
+      if (!(amt > 0)) return;
+      napsDay.forEach(function (n, ni) {
+        if (used.has(ni) || isNaN(n.montant)) return;
+        if (Math.abs(Math.round(n.montant * 100) / 100 - amt) > tol) return;
+        var dist = (n.has_time && p.datetime && n.date_transaction)
+          ? Math.abs(n.date_transaction.getTime() - p.datetime.getTime())
+          : Infinity;
+        pairs.push({ pi: pi, ni: ni, dist: dist });
+      });
+    });
+    pairs.sort(function (a, b) {
+      if (a.dist !== b.dist) return a.dist < b.dist ? -1 : 1;
+      return a.pi - b.pi || a.ni - b.ni;               // sans heure : ordre d'origine
+    });
+    var match = {};
+    pairs.forEach(function (x) {
+      if (match[x.pi] != null || used.has(x.ni)) return;
+      match[x.pi] = x.ni;
+      used.add(x.ni);
+    });
+    return match;
   }
 
   function loadSite(ws) {
@@ -662,6 +762,8 @@
     pos.forEach(function (p) {
       delete p._naps_split_cc;
       delete p._naps_split_row;
+      delete p._naps_row;
+      delete p._naps_time;
     });
 
     // Un ticket site déjà payé en ligne (cmi) mais tapé « Credit card » ne peut
@@ -705,14 +807,17 @@
       var napsDay = naps.filter(function (n) { return n.date === d; });
       var napsUsed = new Set();
 
-      posDay.forEach(function (p) {
+      var ccMatch = pairPosNapsByAmount(posDay, napsDay, napsUsed, function (p) {
+        return Math.round((isNaN(p.total) ? 0 : p.total) * 100) / 100;
+      }, 0);
+      posDay.forEach(function (p, pi) {
         var amt = Math.round((isNaN(p.total) ? 0 : p.total) * 100) / 100;
-        var found = -1;
-        for (var i = 0; i < napsDay.length; i++) {
-          if (napsUsed.has(i)) continue;
-          if (Math.round(napsDay[i].montant * 100) / 100 === amt) { found = i; break; }
+        if (ccMatch[pi] != null) {
+          var nm = napsDay[ccMatch[pi]];
+          p._naps_row = nm.row;
+          p._naps_time = napsHour(nm);
+          return;
         }
-        if (found >= 0) { napsUsed.add(found); return; }
         anomalies.push(posAnomaly(p, { source: "NAPS", severity: "haute",
           type: "Paiement POS absent du TPE",
           detail: "Paiement 'Credit card' de " + amt.toFixed(0) + " DH au POS le " + d +
@@ -729,12 +834,26 @@
       splitDay.forEach(function (p) {
         var ticketTotal = Math.round((isNaN(p.total) ? 0 : p.total) * 100) / 100;
         if (ticketTotal <= 0) return;
-        var found = -1, bestAmt = 0;
-        for (var j = 0; j < napsDay.length; j++) {
-          if (napsUsed.has(j)) continue;
-          var nAmt = Math.round(napsDay[j].montant * 100) / 100;
-          if (nAmt <= 0 || nAmt >= ticketTotal) continue;
-          if (found < 0 || nAmt > bestAmt) { found = j; bestAmt = nAmt; }
+        var found = -1, bestAmt = 0, bestDist = Infinity;
+        // Avec l'heure : la part CB la plus proche du ticket (≤ SPLIT_NAPS_WINDOW_MIN).
+        if (p.datetime) {
+          for (var k = 0; k < napsDay.length; k++) {
+            if (napsUsed.has(k) || !napsDay[k].has_time) continue;
+            var kAmt = Math.round(napsDay[k].montant * 100) / 100;
+            if (kAmt <= 0 || kAmt >= ticketTotal) continue;
+            var dist = Math.abs(minutesBetween(napsDay[k].date_transaction, p.datetime));
+            if (dist > SPLIT_NAPS_WINDOW_MIN) continue;
+            if (dist < bestDist) { found = k; bestAmt = kAmt; bestDist = dist; }
+          }
+        }
+        // Sans heure (ancien relevé) ou rien de proche : règle historique (plus gros montant < total).
+        if (found < 0) {
+          for (var j = 0; j < napsDay.length; j++) {
+            if (napsUsed.has(j)) continue;
+            var nAmt = Math.round(napsDay[j].montant * 100) / 100;
+            if (nAmt <= 0 || nAmt >= ticketTotal) continue;
+            if (found < 0 || nAmt > bestAmt) { found = j; bestAmt = nAmt; }
+          }
         }
         if (found >= 0) {
           napsUsed.add(found);
@@ -748,8 +867,11 @@
         anomalies.push(anomaly({ source: "NAPS", severity: "haute",
           type: "Transaction TPE absente du POS",
           detail: "Transaction NAPS de " + n.montant.toFixed(0) + " DH le " + d +
-                  " (ligne " + n.row + " du relevé) sans équivalent 'Credit card' au POS.",
-          source_ref: d, amount_source: n.montant, file: "NAPS", row: n.row, when: d }));
+                  (napsHour(n) ? " à " + napsHour(n) : "") +
+                  (n.card_type ? " (" + n.card_type + (n.auth_code ? ", autor. " + n.auth_code : "") + ")" : "") +
+                  " — ligne " + n.row + " du relevé — sans équivalent 'Credit card' au POS.",
+          source_ref: d, amount_source: n.montant, file: "NAPS", row: n.row,
+          when: napsHour(n) ? d + " " + napsHour(n) : d }));
       });
     });
     return anomalies;
@@ -1167,7 +1289,7 @@
         types.indexOf("Credit card") >= 0;
       if (!hasCC) return;
 
-      var d = dateKey(p.datetime);
+      var d = napsDayKeyFor(p.datetime, naps);
       if (!d) return;
 
       var napsHits = naps.filter(function (nx) {
@@ -1247,7 +1369,7 @@
     }
     if (naps && ticketHasCreditCard(p)) {
       var cc = ccAmountForNapsMatch(p);
-      var hit = uniqueNapsHit(naps, dateKey(p.datetime), cc);
+      var hit = uniqueNapsHit(naps, napsDayKeyFor(p.datetime, naps), cc);
       if (hit) {
         return { ok: true, kind: "spemp_unattached_naps", napsHit: hit, ccAmt: cc };
       }
@@ -2865,15 +2987,13 @@
       var napsDay = naps.filter(function (n) { return n.date === d; });
       var napsUsed = new Set();
 
-      posDay.forEach(function (p) {
+      var tpeMatch = pairPosNapsByAmount(posDay, napsDay, napsUsed, function (p) {
+        return Math.round((isNaN(p.total) ? 0 : p.total) * 100) / 100;
+      }, AMOUNT_TOL);
+      posDay.forEach(function (p, pi) {
         var amt = Math.round((isNaN(p.total) ? 0 : p.total) * 100) / 100;
         if (amt <= 0) return;
-        var found = -1;
-        for (var i = 0; i < napsDay.length; i++) {
-          if (napsUsed.has(i)) continue;
-          if (Math.abs(napsDay[i].montant - amt) <= AMOUNT_TOL) { found = i; break; }
-        }
-        if (found >= 0) { napsUsed.add(found); return; }
+        if (tpeMatch[pi] != null) return;
         contribs.push({
           user: posUserLabel(p),
           amount: amt,

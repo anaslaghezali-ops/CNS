@@ -218,23 +218,48 @@ def load_glovo(source) -> pd.DataFrame:
 
 def load_naps(source) -> pd.DataFrame:
     """
+    Relevé TPE — deux modèles acceptés :
+      - nouveau (depuis nov. 2026, feuille « Ventes ») : Date (JJ/MM/AAAA) | Heure (HH:MM) |
+        Montant transaction | N° autorisation | Type de carte | Statut | Montant net …
+      - ancien (MON_RELEVE_NAPSPRO) : Date de transaction | Montant
+
     Colonnes normalisées :
-      date_transaction, montant, auth_code, card_type, order_no
+      date_transaction, date, has_time, montant, auth_code, card_type, order_no
     """
-    header_row = _find_header_row(source, ["Date de transaction", "Montant"])
+    header_row = _find_header_row(source, ["Montant transaction", "Date de transaction", "Montant"])
     df = read_excel_safe(source, header=header_row)
+    cols = [str(c).strip() for c in df.columns]
+    df.columns = cols
 
-    rename = {
-        "Date de transaction": "date_transaction",
-        "Montant": "montant",
-        "Code d'autorisation": "auth_code",
-        "Type de carte": "card_type",
-        "N° de commande": "order_no",
-    }
-    df = df.rename(columns=rename)
+    if "Montant transaction" in cols:
+        df = df[df["Montant transaction"].apply(lambda x: _clean_str(x) != "")].copy()
+        # Date au format français JJ/MM/AAAA : dayfirst obligatoire (sinon 07/11 = 11 juillet)
+        dt = pd.to_datetime(
+            df["Date"].astype(str).str.strip() + " " + df["Heure"].astype(str).str.strip(),
+            dayfirst=True, errors="coerce",
+        )
+        df = df.rename(columns={
+            "Montant transaction": "montant",
+            "N° autorisation": "auth_code",
+            "Type de carte": "card_type",
+            "N° commande": "order_no",
+            "Montant net": "montant_net",
+            "Statut": "statut",
+        })
+        df["date_transaction"] = dt
+        df["has_time"] = dt.notna()
+    else:
+        df = df.rename(columns={
+            "Date de transaction": "date_transaction",
+            "Montant": "montant",
+            "Code d'autorisation": "auth_code",
+            "Type de carte": "card_type",
+            "N° de commande": "order_no",
+        })
+        df = df[df["montant"].apply(lambda x: _clean_str(x) != "")].copy()
+        df["date_transaction"] = pd.to_datetime(df["date_transaction"], errors="coerce")
+        df["has_time"] = False
 
-    df = df[df["montant"].apply(lambda x: _clean_str(x) != "")].copy()
-    df["date_transaction"] = pd.to_datetime(df["date_transaction"], errors="coerce")
     df["date"] = df["date_transaction"].dt.date
     df["montant"] = pd.to_numeric(df["montant"], errors="coerce")
 

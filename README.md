@@ -33,7 +33,7 @@ Redirection depuis la racine du dépôt : [`index.html`](index.html) → `docs/`
 |---------|------|----------------------------------|
 | **POS (Mahaal)** | Fichier maître : toutes les transactions caisse | — |
 | **Glovo** | Commandes de la marketplace Glovo | Ticket name `1-3 chiffres` · montant (col W − col AE) · heure (≤ 20 min après réception) |
-| **NAPS (TPE)** | Relevé des paiements par carte | Date (col I) + montant (col N) → paiements `Credit card` |
+| **NAPS (TPE)** | Relevé des paiements par carte (nouveau modèle « Ventes » ou ancien relevé NAPSPRO) | Journée + montant (`Montant transaction`) → paiements `Credit card` ; à montant égal, la transaction **la plus proche en heure** |
 | **Site** | Commandes du site web | Identifiant (col A) = ticket name |
 
 ## Règles de réconciliation
@@ -49,7 +49,7 @@ Redirection depuis la racine du dépôt : [`index.html`](index.html) → `docs/`
 
 **Correspondances de paiement :**
 - Glovo `Online` → POS `Bank Transfer` · Glovo `Cash` → POS `Cash`
-- NAPS → toujours `Credit card` au POS
+- NAPS → toujours `Credit card` au POS (nouveau relevé : date `JJ/MM/AAAA` + heure, rattachées à la journée caisse 03:00 → 02:59)
 - Site → toujours `Bank Transfer` au POS
 
 ## Anomalies détectées

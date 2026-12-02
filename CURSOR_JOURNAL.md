@@ -952,6 +952,37 @@ côté Site, contrairement à Glovo, l'identifiant de commande **est** celui à 
 
 ---
 
+### 2026-12-02 — Nouveau modèle Excel TPE (date + heure) et appariement par heure
+
+**Demandé par** : gérant — le prestataire TPE a changé le modèle de son export Excel.
+
+**Nouveau format** (feuille « Ventes », en-tête ligne 1) : `Point de vente | Mode de paiement |
+N° autorisation | Date | Heure | Type de carte | Type de transaction | N° carte |
+Montant transaction | Pourboire | Commission HT | TVA sur commission | Montant net | Devise |
+Statut | N° télécollecte | N° commande | STAN | N° TPE | Réf. paiement`.
+`Date` est un **texte JJ/MM/AAAA** (piège : `new Date("07/11/2026")` = 11 juillet) ;
+`Heure` = `HH:MM`. Un fichier peut couvrir ~2 mois (954 lignes, 1/10 → 28/11).
+
+**Règles appliquées** :
+- `loadNAPS` détecte le modèle via l'en-tête `Montant transaction` ; ancien relevé
+  (`Date de transaction` + `Montant`) toujours accepté.
+- Montant rapproché = `Montant transaction` (brut, avant commission) ; `Montant net`,
+  n° d'autorisation, type de carte et statut sont conservés sur la ligne.
+- Avec l'heure, `naps[].date` = **journée caisse** (03:00 → 02:59), comme le POS.
+- Appariement CB POS ↔ TPE (`pairPosNapsByAmount`) : à montant égal, paires formées
+  par **écart d'heure croissant** (pas de fenêtre max : l'heure départage, elle ne crée pas
+  d'anomalie). Sans heure : ordre du fichier, comme avant. Utilisé dans `reconcileNaps` et
+  `collectNapsTpeContributions`.
+- Split « Cash, Credit card » : part CB = ligne TPE la plus proche du ticket
+  (≤ `SPLIT_NAPS_WINDOW_MIN` = 60 min), sinon règle historique (plus gros montant < total).
+- Anomalie « Transaction TPE absente du POS » : affiche heure, type de carte, n° d'autorisation.
+- Le statut (« Virement effectué » / « En cours ») n'est pas filtré : les deux sont des paiements.
+
+**Fichiers modifiés** : `docs/reconcile.js` (version `2026-12-02 · 1`),
+`reconciliation/loaders.py`, `README.md`.
+
+---
+
 ## Template pour les prochaines entrées
 
 ```markdown
